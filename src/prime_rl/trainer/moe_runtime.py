@@ -5,14 +5,15 @@ from torch import nn
 from torch.distributed import ProcessGroup
 from torch.distributed.tensor.parallel import parallelize_module
 
-from prime_rl.configs.trainer import (
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.configs.components.trainer.moe import (
     BF16MoEComputeConfig,
     DeepEPMoEDispatchConfig,
     DeepGemmFP8MoEComputeConfig,
     MegaMoeMoEDispatchConfig,
-    ModelConfig,
     MoERuntimeConfig,
     MXFP8MoEComputeConfig,
+    NVFP4MoEComputeConfig,
     TorchMoEDispatchConfig,
 )
 from prime_rl.trainer.distributed.expert_parallel import ExpertWeightParallel
@@ -26,6 +27,7 @@ from prime_rl.trainer.models.layers.expert_compute import (
     BF16ExpertCompute,
     DeepGemmFP8ExpertCompute,
     ExpertCompute,
+    FusedDispatchExpertCompute,
     MXFP8ExpertCompute,
 )
 from prime_rl.trainer.models.layers.mega_moe import (
@@ -40,14 +42,14 @@ from prime_rl.trainer.vlm import get_language_model
 from prime_rl.utils.logger import get_logger
 
 
-def setup_moe_comm_env(config: ModelConfig) -> None:
+def setup_moe_comm_env(config: TrainerModelConfig) -> None:
     """Environment the MoE dispatch needs before torch distributed creates NCCL communicators."""
     dispatch = config.moe.dispatch
     if isinstance(dispatch, MegaMoeMoEDispatchConfig):
         default_nccl_max_ctas(dispatch.num_reserved_sms, num_concurrent_nccl_kernels(config.dp_replicate))
 
 
-def _resolve_expert_compute(config: ModelConfig) -> ExpertCompute:
+def _resolve_expert_compute(config: TrainerModelConfig) -> ExpertCompute:
     compute = config.moe.compute
     if isinstance(compute, BF16MoEComputeConfig):
         if compute.backend == "sonicmoe":
@@ -72,18 +74,26 @@ def _resolve_expert_compute(config: ModelConfig) -> ExpertCompute:
             kernel=kernel,
             high_precision_wgrad=compute.recipe == "mxfp8_rceil_wgrad_with_hp",
         )
+    if isinstance(compute, NVFP4MoEComputeConfig):
+        import prime_kernels
+
+        from prime_rl.trainer.models.layers.nvfp4_experts import NVFP4ExpertCompute
+
+        return NVFP4ExpertCompute(
+            prime_kernels.load("mxfp8_moe"), four_over_six=compute.four_over_six, flashinfer_env=compute.flashinfer_env
+        )
     raise TypeError(f"Unsupported MoE compute config: {type(compute).__name__}")
 
 
 def _resolve_mega_moe_compute(
     moe: MoE, dispatch: MegaMoeMoEDispatchConfig, group: ProcessGroup, dp_replicate: int
-) -> MegaMoEExpertCompute:
+) -> FusedDispatchExpertCompute:
     if dispatch.max_tokens_per_rank is None:
         raise ValueError(
             "Mega MoE dispatch needs `model.moe.dispatch.max_tokens_per_rank`; the trainer configs derive it from "
             "the micro batch and model.cp, set it explicitly when configuring the model on its own."
         )
-    return MegaMoEExpertCompute(
+    kwargs = dict(
         num_experts=moe.experts.num_experts,
         top_k=moe.router.top_k,
         hidden=moe.experts.down_proj.shape[1],
@@ -91,11 +101,17 @@ def _resolve_mega_moe_compute(
         group=group,
         max_tokens_per_rank=dispatch.max_tokens_per_rank,
         num_sms=reserve_sms_for_comm(dispatch.num_reserved_sms, num_concurrent_nccl_kernels(dp_replicate)),
-        precision=dispatch.precision,
     )
+    if dispatch.llep is not None:
+        from prime_rl.trainer.models.layers.llep_mega_moe import LLEPMegaMoEExpertCompute
+
+        return LLEPMegaMoEExpertCompute(
+            **kwargs, options=dispatch.llep, precision=dispatch.precision, four_over_six=dispatch.four_over_six
+        )
+    return MegaMoEExpertCompute(**kwargs, precision=dispatch.precision, four_over_six=dispatch.four_over_six)
 
 
-def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims) -> None:
+def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
     moe_layers = [module for module in model.modules() if isinstance(module, MoE)]
     if not moe_layers:
         if config.moe != MoERuntimeConfig():

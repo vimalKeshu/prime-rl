@@ -26,7 +26,7 @@ from torch.nn import functional as F
 # Module-name substrings that stay unquantized: norms, embeddings, output head,
 # MoE router gates, GatedDeltaNet low-rank projections, MTP/indexer projections,
 # vision tower. Mirrors the trainer's _DEFAULT_FP8_IGNORE_PATTERNS
-# (configs/trainer.py), adapted to HF checkpoint names.
+# (configs/components/trainer.py), adapted to HF checkpoint names.
 SKIP_SUBSTRINGS = (
     "norm",
     "embed",
@@ -60,8 +60,11 @@ def quantize_to_fp8_blockwise(weight: Tensor, block_size: int = 128) -> tuple[Te
     ).permute(0, 2, 1, 3)
 
     fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    inv_fp8_max = torch.tensor(1.0 / fp8_max, dtype=torch.float32, device=weight.device)
     max_abs = blocks.float().abs().amax(dim=(2, 3))
-    scales = (max_abs / fp8_max).clamp(min=1e-12)
+    # CUDA divides by a scalar via a float32 reciprocal. Round that reciprocal
+    # before multiplying so CPU exports produce the same block scales.
+    scales = (max_abs * inv_fp8_max).clamp(min=1e-12)
     blocks_fp8 = (blocks.float() / scales[:, :, None, None]).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
 
     quantized = blocks_fp8.permute(0, 2, 1, 3).reshape(padded_rows, padded_cols)[:rows, :cols].contiguous()

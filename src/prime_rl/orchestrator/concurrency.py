@@ -59,7 +59,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from prime_rl.configs.orchestrator import ConcurrencyConfig
+from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.orchestrator.trainer_capacity import TrainerCapacity
 from prime_rl.utils.logger import get_logger
@@ -417,6 +417,13 @@ class ConcurrencyController(Reconfigurable):
         self.on_overload = on_overload
         self.get_train_finished = get_train_finished or self.get_train_finished
         self.trainer = trainer
+
+    def restore(self, max_inflight: int) -> None:
+        """Start from the cap a rollout checkpoint saved, clamped into the band, so the
+        rollouts the run restores do not wait for the startup ramp."""
+        self.cap = self.clamp(float(max_inflight))
+        self.bootstrapped = True
+        self.apply_limit(int(self.cap), reason=None)
 
     # ── inbound hooks ────────────────────────────────────────────────────────
 

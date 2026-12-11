@@ -8,24 +8,26 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import msgspec
 import prime_runs as pr
 from prime_runs.config import Config
 
-from prime_rl.configs.eval import EvalConfig, SFTOnlineEvalConfig
-from prime_rl.configs.monitors import PrimeMonitorConfig
-from prime_rl.configs.orchestrator import OrchestratorConfig
-from prime_rl.configs.rl import RLConfig
-from prime_rl.configs.supervised import SupervisedTrainerConfig
-from prime_rl.configs.trainer import TrainerConfig
-from prime_rl.monitors.base import Kind, Monitor, Subset
-from prime_rl.utils.config import BaseConfig
+from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.monitors import PrimeMonitorConfig
+from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
+from prime_rl.configs.entrypoints.eval import EvalConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.monitors.base import Kind, Monitor
 from prime_rl.utils.links import publish_link, register_links
 from prime_rl.utils.pathing import get_platform_run_path
 from prime_rl.utils.record import update_record
 from prime_rl.utils.utils import sanitize
 
 if TYPE_CHECKING:
-    import verifiers.v1 as vf
+    from prime_rl.env.heads import EpisodeHead, EpisodeRecord
 
 BASE_URL_VAR = "PRIME_API_BASE"
 EVAL_ID_VAR = "PRIME_RUNS_EVAL_ID"
@@ -42,14 +44,14 @@ NO_KEY = (
 
 
 def _base_url() -> str | None:
-    """$PRIME_API_BASE historically points at the RFT API root (``.../api/v1/rft``);
+    """$PRIME_API_BASE may point at the RFT API root (``.../api/v1/rft``);
     the SDK takes the platform base URL. Unset means the SDK resolves it."""
     base = os.getenv(BASE_URL_VAR)
     return base.rstrip("/").removesuffix("/rft") if base else None
 
 
 def register(
-    config: RLConfig | OrchestratorConfig | SupervisedTrainerConfig | None,
+    config: RLConfig | OrchestratorConfig | SupervisedTrainerSection | None,
     name: str | None,
     mode: str,
     id: str | None = None,
@@ -63,7 +65,7 @@ def register(
         # The RFT API requires a base model.
         init_kwargs = {"name": name, "model": "unknown"}
     else:
-        if isinstance(config, SupervisedTrainerConfig):
+        if isinstance(config, SupervisedTrainerSection):
             model = config.model.name
             # SFT and pretraining train on a dataset, not on environments, and have no rollouts.
             environments = []
@@ -78,13 +80,13 @@ def register(
             model = orchestrator.model.name
             environments = [env.env_id for env in orchestrator.train.source]
             training = pr.TrainingSpec(
-                max_steps=orchestrator.max_steps or 0,
+                max_steps=config.max_steps or 0,
                 batch_size=orchestrator.batch_size,
                 rollouts_per_example=max(
                     (source.group_size for source in orchestrator.train.source), default=orchestrator.train.group_size
                 ),
                 seq_len=orchestrator.seq_len,
-                wandb_project=orchestrator.monitors.wandb.project if orchestrator.monitors.wandb else None,
+                wandb_project=config.monitors.wandb.project if config.monitors.wandb else None,
             )
         init_kwargs = dict(
             name=name,
@@ -109,7 +111,7 @@ def register(
 
 
 @contextmanager
-def launch_run(config: RLConfig | SupervisedTrainerConfig, prime: PrimeMonitorConfig | None) -> Iterator[None]:
+def launch_run(config: RLConfig | SupervisedTrainerSection, prime: PrimeMonitorConfig | None) -> Iterator[None]:
     """Register the launch's Prime run around starting its components, which attach to
     it: its id becomes ``$PRL_RUN_ID`` and ``$RUN_ID``. A launch that fails marks the
     run failed, and one that ends cleanly finishes it once every component exited - the
@@ -206,25 +208,31 @@ class PrimeMonitor(Monitor):
         # step=None rows keep a time anchor.
         self.run.log_metrics(metrics, step=step)
 
-    async def log_episodes(self, episodes: list[vf.Episode], step: int, kind: Kind, subset: Subset) -> None:
-        """Every episode ships whole as it arrives (the ``all`` subset), errored and
-        filtered ones included, online evals too. The SDK keys each to its dispatch
-        step and work type off ``run.work`` - the ``TrainRunInfo`` the dispatcher
-        stamps at emit time."""
-        if subset != "all" or not episodes:
+    def wants_record(self, kind: Kind, group_id: str | None) -> bool:
+        return True
+
+    async def log_records(self, records: list[tuple[EpisodeHead, EpisodeRecord]], step: int, kind: Kind) -> None:
+        """Every episode ships whole as it arrives, errored and filtered ones included, online
+        evals too, as the record its env worker serialized. The SDK keys each to its dispatch
+        step and work type off ``run.work`` - the ``TrainRunInfo`` the dispatcher stamps."""
+        if not records:
             return
         if self.run is not None:
+            uploads = [
+                RecordUpload(episode, record, run_id=self.run.id, run_type=self.run._spec.kind)
+                for episode, record in records
+            ]
             # A queue put that never blocks.
-            self.run.log_episodes(episodes)
+            self.run.log_episodes(uploads)
             return
-        by_env: dict[str, list[vf.Episode]] = {}
-        for episode in episodes:
+        by_env: dict[str, list[tuple[EpisodeHead, EpisodeRecord]]] = {}
+        for episode, record in records:
             if episode.env.name is not None:
-                by_env.setdefault(episode.env.name, []).append(episode)
+                by_env.setdefault(episode.env.name, []).append((episode, record))
         for env_name, batch in by_env.items():
             run = await self.run_for(env_name, step)
             if run is not None:
-                run.log_episodes(batch)
+                run.log_episodes([RecordUpload(ep, rec, run_id=run.id, run_type=run._spec.kind) for ep, rec in batch])
 
     async def finalize(self, paused: bool = False) -> None:
         # An epoch the run did not finish leaves its evaluation open: close it as cancelled.
@@ -345,15 +353,94 @@ class PrimeMonitor(Monitor):
         if self.run is None:
             await self.run_for(env_name, step, expected)
 
-    async def log_eval_epoch(self, env_name: str, step: int, episodes: list[vf.Episode]) -> None:
+    async def log_eval_epoch(self, env_name: str, step: int, summary: dict[str, Any]) -> None:
         if self.run is not None:
             return
         run = await self.run_for(env_name, step)
         if run is None:
             return
         try:
-            await asyncio.to_thread(run.finish, pr.metrics.from_episodes(episodes))
+            await asyncio.to_thread(run.finish, summary)
         except Exception as e:
             self.logger.warning(f"Failed to finish the {env_name} (Step {step}) evaluation: {type(e).__name__}: {e}")
             return
         self.logger.info(f"Uploaded {env_name} (Step {step}) evaluation - {run.url}")
+
+
+class _RunInfo:
+    def __init__(self, id: str, type: str, work: Any = None, name: Any = None) -> None:
+        self.id = id
+        self.type = type
+        self.work = work
+        self.name = name
+
+
+def _stamp_json_run(raw: bytes, run_id: str, run_type: str) -> bytes:
+    """Restamp ``run.id`` and ``run.type`` on the episode and each member trace without
+    decoding the other fields."""
+    fields = msgspec.json.decode(raw, type=dict[str, msgspec.Raw])
+    run = msgspec.json.decode(fields["run"]) if "run" in fields else {}
+    if not isinstance(run, dict):
+        run = {}
+    run["id"] = run_id
+    run["type"] = run_type
+    fields["run"] = msgspec.Raw(msgspec.json.encode(run))
+    if "traces" in fields:
+        traces = msgspec.json.decode(fields["traces"], type=list[dict[str, msgspec.Raw]])
+        for trace in traces:
+            t_run = msgspec.json.decode(trace["run"]) if "run" in trace else dict(run)
+            if not isinstance(t_run, dict):
+                t_run = dict(run)
+            t_run["id"] = run_id
+            t_run["type"] = run_type
+            trace["run"] = msgspec.Raw(msgspec.json.encode(t_run))
+        fields["traces"] = msgspec.Raw(msgspec.json.encode(traces))
+    return msgspec.json.encode(fields)
+
+
+class RecordUpload:
+    """An episode for the Prime SDK as its env worker serialized it: the SDK uploads a record
+    that names its run as is (``to_json``), and maps one that does not (``to_record``) to key
+    it to the run."""
+
+    def __init__(
+        self,
+        episode: EpisodeHead,
+        record: EpisodeRecord,
+        *,
+        run_id: str | None = None,
+        run_type: str | None = None,
+    ) -> None:
+        if (
+            run_id is not None
+            and run_type is not None
+            and (getattr(episode.run, "id", None) != run_id or getattr(episode.run, "type", None) != run_type)
+        ):
+            self.run: Any = _RunInfo(
+                run_id,
+                run_type,
+                work=getattr(episode.run, "work", None),
+                name=getattr(episode.run, "name", None),
+            )
+            self._restamp: tuple[str, str] | None = (run_id, run_type)
+        else:
+            self.run = episode.run
+            self._restamp = None
+        self.env_name = episode.env.name
+        # Every trace of the record carries the episode's run (`Episode.record_run`).
+        self.traces = [_TraceRun(self.run) for _ in episode.traces]
+        self._json = record.json
+
+    def to_json(self) -> bytes:
+        if self._restamp is not None:
+            return _stamp_json_run(self._json, *self._restamp)
+        return self._json
+
+    def to_record(self) -> dict[str, Any]:
+        """The record as a mapping the SDK can key to the run."""
+        return msgspec.json.decode(self.to_json())
+
+
+class _TraceRun:
+    def __init__(self, run: Any) -> None:
+        self.run = run

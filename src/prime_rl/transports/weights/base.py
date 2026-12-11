@@ -1,4 +1,5 @@
 import asyncio
+import os
 import shutil
 import time
 from abc import ABC, abstractmethod
@@ -8,11 +9,11 @@ from typing import final
 
 import torch.nn as nn
 
-from prime_rl.configs.shared import WeightBroadcastConfig
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.orchestrator.clients import AdminPlane
 from prime_rl.trainer.world import get_world, wait_for_master
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.pathing import get_all_ckpt_steps, get_broadcast_dir, get_step_path
+from prime_rl.utils.pathing import get_all_ckpt_steps, get_broadcast_dir, get_step_path, marker_exists
 
 # Broadcast-dir sentinels. Every transport goes through the same four stages:
 # the trainer resets the step dir and raises ``.sender_ready``, the consumer
@@ -24,6 +25,11 @@ SENDER_READY_MARKER = ".sender_ready"
 RECEIVER_READY_MARKER = ".receiver_ready"
 STARTED_MARKER = ".started"
 FINISHED_MARKER = ".finished"
+
+
+def resolve_weight_broadcast_host(host: str) -> str:
+    """Allow an external orchestrator to wire the weight broadcast peer host via env."""
+    return os.environ.get("PRL_WEIGHT_BROADCAST_HOST") or host
 
 
 def prune_broadcasts_beyond(output_dir: Path, step: int) -> None:
@@ -92,7 +98,7 @@ class WeightSender(ABC):
         self.logger.debug(f"Waiting for the receiver at {ready_file}")
         start = time.monotonic()
         last_log = start
-        while not ready_file.exists():
+        while not marker_exists(ready_file):
             now = time.monotonic()
             if now - start > self.timeout:
                 raise TimeoutError(f"No receiver joined the broadcast within {self.timeout}s ({ready_file})")
@@ -149,7 +155,7 @@ class WeightReceiver(ABC):
 
     def is_published(self, step: int) -> bool:
         """Whether the trainer has offered v{step}."""
-        return (self.step_dir(step) / SENDER_READY_MARKER).exists()
+        return marker_exists(self.step_dir(step) / SENDER_READY_MARKER)
 
     def next_version(self, current: int) -> int:
         """Newest version offered beyond ``current``; ``current`` if none."""
@@ -161,7 +167,7 @@ class WeightReceiver(ABC):
         advances ``policy.version`` — the version must never move ahead of a
         confirmed offer."""
         sender_ready = self.step_dir(step) / SENDER_READY_MARKER
-        while not sender_ready.exists():
+        while not marker_exists(sender_ready):
             if cancelled is not None and cancelled():
                 raise asyncio.CancelledError
             await asyncio.sleep(0.1)

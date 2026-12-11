@@ -5,10 +5,10 @@ from pathlib import Path
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
-from prime_rl.configs.shared import FileSystemWeightBroadcastConfig
-from prime_rl.configs.trainer import LoRAConfig
+from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig
+from prime_rl.configs.components.trainer.model import LoRAConfig
 from prime_rl.orchestrator.clients import load_lora_adapter
-from prime_rl.trainer.lora import get_lora_state, save_lora_config
+from prime_rl.trainer.lora import get_lora_state, policy_state_dict, save_lora_config
 from prime_rl.transports.weights.base import (
     FINISHED_MARKER,
     RECEIVER_READY_MARKER,
@@ -16,6 +16,7 @@ from prime_rl.transports.weights.base import (
     WeightReceiver,
     WeightSender,
 )
+from prime_rl.utils.pathing import marker_exists
 from prime_rl.utils.weights import (
     convert_state_dict_to_hf,
     gather_weights_parallel,
@@ -58,7 +59,7 @@ class FileSystemWeightSender(WeightSender):
                     dropout=self.lora_config.dropout,
                 )
         else:
-            state_dict = gather_weights_parallel(model)
+            state_dict = gather_weights_parallel(model, policy_state_dict(model))
             state_dict = convert_state_dict_to_hf(model, state_dict)
             self.logger.debug(f"Saving weights to {step_dir}")
             save_state_dict_parallel(state_dict, step_dir)
@@ -74,8 +75,9 @@ class FileSystemWeightReceiver(WeightReceiver):
     async def receive(self, step: int) -> None:
         weights_dir = self.step_dir(step)
         # A trainer restarted mid-broadcast offers the version again: acknowledge every offer.
-        while not (weights_dir / FINISHED_MARKER).exists():
-            if (weights_dir / SENDER_READY_MARKER).exists() and not (weights_dir / RECEIVER_READY_MARKER).exists():
+        while not marker_exists(weights_dir / FINISHED_MARKER):
+            offered = marker_exists(weights_dir / SENDER_READY_MARKER)
+            if offered and not marker_exists(weights_dir / RECEIVER_READY_MARKER):
                 # The trainer resets the directory for a new offer; the next pass acknowledges it.
                 with contextlib.suppress(FileNotFoundError):
                     self._ack(step)
